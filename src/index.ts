@@ -1,1 +1,3 @@
-export default {}
+const plugin = {}
+
+export default plugin

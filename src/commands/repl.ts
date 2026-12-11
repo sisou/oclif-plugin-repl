@@ -1,69 +1,74 @@
-import repl from 'repl'
-import {join} from 'path'
 import {Command} from '@oclif/core'
-import string2Argv from 'string-argv'
+import fs from 'node:fs'
+import path from 'node:path'
+import repl from 'node:repl'
 
-import type {REPLServer} from 'repl'
+type REPLServer = ReturnType<typeof repl.start>
 
 export default class Repl extends Command {
   static description = 'Open an interactive REPL session to run commands'
-
   static examples = ['$ repl']
-
   static postRun: ((repl: {
-    server: REPLServer,
-    setPrompt(prompt: string): void,
-  }) => any) | undefined
+    server: REPLServer;
+    setPrompt(prompt: string): void;
+  }) => unknown) | undefined
 
-  private commands: {id: string; description?: string}[] = []
+  private readonly commands: Array<{description?: string; id: string}> = []
 
-  async run() {
+  async run(): Promise<void> {
+    // string-argv is ESM-only, so it has to be imported dynamically from this CommonJS module
+    const {default: string2Argv} = await import('string-argv')
     this.log('Entering REPL: type `Ctrl+C` or `.exit` to exit')
-    let server: REPLServer
     await new Promise(() => {
-      let inUse = false
-      server = repl.start({
-        eval: async message => {
-          const [id, ...argv] = string2Argv(message)
-          try {
-            if (id && !inUse) {
-              inUse = true
-              if (id === this.id) {
-                this.log('I heard you liked REPLs, so I put a REPL in a REPL.')
-              } else {
-                await this.config.runCommand(id, argv)
-              }
-            }
-          } catch (error) {
-            if (error.code !== 'EEXIT') {
-              this.log(error.message)
-            }
-          }
-          inUse = false
-          server.prompt()
-        },
+      let isInUse = false
+      let isClosed = false
+      const server = repl.start({
         completer: (line: string) => {
           if (this.commands.length === 0) {
             this.commands.push({id: '.exit'})
-            this.config.plugins.forEach(plugin => {
-              plugin.commands.forEach(commands => {
-                try {
-                  if (commands.hidden) return
-                  this.commands.push({
-                    id: commands.id,
-                    description: commands.description || '',
-                  })
-                } catch (error) { }
+            for (const command of this.config.commands) {
+              if (command.hidden) continue
+              this.commands.push({
+                description: command.description ?? '',
+                id: command.id,
               })
-            })
+            }
           }
+
           const result: [string[], string] = [
             this.commands
-              .filter(command => command.id.startsWith(line))
-              .map(command => command.id),
+            .filter(command => command.id.startsWith(line))
+            .map(command => command.id),
             line,
           ]
           return result
+        },
+        eval: (input: string) => {
+          const [id, ...argv] = string2Argv(input)
+          if (!id || isInUse) {
+            server.displayPrompt()
+            return
+          }
+
+          isInUse = true
+          const execute = async () => {
+            if (id === this.id) {
+              this.log('I heard you liked REPLs, so I put a REPL in a REPL.')
+              return
+            }
+
+            await this.config.runCommand(id, argv)
+          }
+
+          execute()
+          .catch((error: unknown) => {
+            const {code, message} = error as {code?: string; message: string}
+            if (code !== 'EEXIT') this.log(message)
+          })
+          .finally(() => {
+            isInUse = false
+            if (!isClosed) server.displayPrompt()
+          })
         },
       })
 
@@ -75,23 +80,21 @@ export default class Repl extends Command {
         },
       })
 
-      if (process.versions.node.split('.')[0] >= '12') {
-        const history_file = join(this.config.cacheDir, '.repl_history')
-        // @ts-expect-error 'setupHistory' is only available from Node v11.10, but v8 is the minimum in package.json
-        server.setupHistory(history_file, (error: Error) => {
-          if (error) this.debug(`Failed to setup REPL history: ${error.message}`)
-          else this.debug(`Initialized REPL history at ${history_file}`)
-        })
-      }
+      fs.mkdirSync(this.config.cacheDir, {recursive: true})
+      const historyFile = path.join(this.config.cacheDir, '.repl_history')
+      server.setupHistory(historyFile, error => {
+        if (error) this.debug(`Failed to setup REPL history: ${error.message}`)
+        else this.debug(`Initialized REPL history at ${historyFile}`)
+      })
 
       server.on('exit', () => {
-        this.config.runHook('postrun', {
-          // @ts-expect-error
-          Command: Repl,
+        isClosed = true
+        void this.config.runHook('postrun', {
           argv: this.argv,
+          Command: Repl,
         })
       })
     })
-    process.exit() // eslint-disable-line unicorn/no-process-exit, no-process-exit
+    process.exit() // eslint-disable-line unicorn/no-process-exit
   }
 }
